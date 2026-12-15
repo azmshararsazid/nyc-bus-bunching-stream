@@ -1,0 +1,60 @@
+# Full streaming stack on your machine:
+#   docker compose up --build
+# Redpanda (Kafka-compatible broker) + console UI at http://localhost:8080, Redis for live
+# vehicle state, a producer replaying two hours of buses at 20x speed, and the detector.
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda start
+      - --overprovisioned
+      - --smp 1
+      - --memory 512M
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      retries: 20
+
+  console:
+    image: docker.redpanda.com/redpandadata/console:v2.7.2
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports: ["8080:8080"]
+    depends_on:
+      redpanda: {condition: service_healthy}
+
+  init-topics:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    entrypoint: >
+      bash -c "rpk topic create bus.pings -p 4 -X brokers=redpanda:9092 &&
+               rpk topic create bus.headways bus.alerts bus.metrics bus.pings.late bus.pings.dlq
+               -X brokers=redpanda:9092 || true"
+    depends_on:
+      redpanda: {condition: service_healthy}
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  processor:
+    build: .
+    command: ["process"]
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      init-topics: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+    restart: on-failure
+
+  producer:
+    build: .
+    command: ["produce", "--speedup", "20"]
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+    depends_on:
+      init-topics: {condition: service_completed_successfully}
